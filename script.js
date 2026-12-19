@@ -1099,15 +1099,114 @@ const BANK_IS_VALID = validateQuestionBank(QUESTION_BANK);
 const state = {
   view: 'landing',
   test: null,   // active test session
-  lastResult: null
+  lastResult: null,
+  soundEnabled: true,
+  audioCtx: null,
+  testPausedForModal: false,
+  advanceTimeout: null
 };
 
+/* ---------------------------------------------------------
+   4.1 WEB AUDIO SYNTHESIZER (pure browser Web Audio API)
+   --------------------------------------------------------- */
+function getAudioContext() {
+  if (!state.audioCtx && (window.AudioContext || window.webkitAudioContext)) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    state.audioCtx = new AudioCtx();
+  }
+  if (state.audioCtx && state.audioCtx.state === 'suspended') {
+    state.audioCtx.resume();
+  }
+  return state.audioCtx;
+}
+
+function playSound(type) {
+  if (!state.soundEnabled) return;
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+
+    if (type === 'click') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(640, now);
+      gain.gain.setValueAtTime(0.06, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+      osc.start(now);
+      osc.stop(now + 0.05);
+    } else if (type === 'select') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(500, now);
+      osc.frequency.exponentialRampToValueAtTime(740, now + 0.07);
+      gain.gain.setValueAtTime(0.08, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+      osc.start(now);
+      osc.stop(now + 0.08);
+    } else if (type === 'tick') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(880, now);
+      gain.gain.setValueAtTime(0.04, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.035);
+      osc.start(now);
+      osc.stop(now + 0.035);
+    } else if (type === 'finish') {
+      [523.25, 659.25, 783.99, 1046.50].forEach((freq, idx) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.connect(g);
+        g.connect(ctx.destination);
+        o.type = 'sine';
+        o.frequency.setValueAtTime(freq, now + idx * 0.08);
+        g.gain.setValueAtTime(0.08, now + idx * 0.08);
+        g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.08 + 0.28);
+        o.start(now + idx * 0.08);
+        o.stop(now + idx * 0.08 + 0.3);
+      });
+    }
+  } catch (e) { /* audio unavailable or blocked by browser */ }
+}
+
+function updateSoundUI() {
+  const onIcon = document.querySelector('.icon-sound-on');
+  const offIcon = document.querySelector('.icon-sound-off');
+  const btn = document.getElementById('soundToggle');
+  if (onIcon && offIcon) {
+    onIcon.style.display = state.soundEnabled ? 'block' : 'none';
+    offIcon.style.display = state.soundEnabled ? 'none' : 'block';
+  }
+  if (btn) {
+    btn.setAttribute('title', `Sound Effects: ${state.soundEnabled ? 'On' : 'Muted'}`);
+  }
+}
+
+/* ---------------------------------------------------------
+   4.2 VIEW ROUTING
+   --------------------------------------------------------- */
+function stopActiveTest() {
+  if (state.test) {
+    clearInterval(state.test.timer);
+    clearTimeout(state.test.memoryHideTimeout);
+  }
+  clearTimeout(state.advanceTimeout);
+  state.test = null;
+  __answerLocked = false;
+  state.testPausedForModal = false;
+}
+
 function showView(name) {
+  if (state.view === 'test' && name !== 'test') {
+    stopActiveTest();
+  }
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   const el = document.getElementById('view-' + name);
   if (el) el.classList.add('active');
   state.view = name;
   window.scrollTo({ top: 0, behavior: 'auto' });
+
   if (name === 'test') {
     document.addEventListener('visibilitychange', onVisibilityChange);
   } else {
@@ -1122,22 +1221,23 @@ function scrollToId(id) {
 }
 
 /* ---------------------------------------------------------
-   5. LANDING / NAV INTERACTIONS
+   5. LANDING / NAV INTERACTIONS & MODAL
    --------------------------------------------------------- */
 function initHeroDial() {
   const progress = document.getElementById('heroDialProgress');
   const ticksGroup = document.getElementById('heroTicks');
   const CIRC = 2 * Math.PI * 96;
   progress.style.strokeDasharray = String(CIRC);
-  // sample score ~128/160 scaled to arc
   const pct = Math.min(1, (128 - 55) / (160 - 55));
   requestAnimationFrame(() => {
     progress.style.strokeDashoffset = String(CIRC * (1 - pct));
   });
+
+  // Ticks framed safely within 220x220 viewBox (r1 = 80, r2 = 86)
   let ticksSvg = '';
-  for (let t = 0; t < 40; t++) {
-    const a = (Math.PI * 2 * t) / 40;
-    const r1 = 108, r2 = 114;
+  for (let t = 0; t < 36; t++) {
+    const a = (Math.PI * 2 * t) / 36;
+    const r1 = 80, r2 = 86;
     const x1 = 110 + r1 * Math.cos(a), y1 = 110 + r1 * Math.sin(a);
     const x2 = 110 + r2 * Math.cos(a), y2 = 110 + r2 * Math.sin(a);
     ticksSvg += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"/>`;
@@ -1145,13 +1245,79 @@ function initHeroDial() {
   ticksGroup.innerHTML = ticksSvg;
 }
 
+function openExitModal() {
+  if (state.view !== 'test' || !state.test) return;
+  state.testPausedForModal = true;
+  clearInterval(state.test.timer);
+  const modal = document.getElementById('exitModal');
+  modal.classList.add('active');
+  modal.setAttribute('aria-hidden', 'false');
+}
+
+function closeExitModal() {
+  const modal = document.getElementById('exitModal');
+  modal.classList.remove('active');
+  modal.setAttribute('aria-hidden', 'true');
+  if (state.view === 'test' && state.test && state.testPausedForModal) {
+    state.testPausedForModal = false;
+    resumeTimer();
+  }
+}
+
+function resumeTimer() {
+  const t = state.test;
+  if (!t || __answerLocked) return;
+  clearInterval(t.timer);
+  t.timer = setInterval(() => {
+    t.remainingSeconds -= 0.1;
+    if (t.remainingSeconds <= 0) {
+      t.remainingSeconds = 0;
+      updateTimerUI(0, t.timeLimit);
+      clearInterval(t.timer);
+      handleTimeout();
+      return;
+    }
+    updateTimerUI(t.remainingSeconds, t.timeLimit);
+  }, 100);
+}
+
 function initNav() {
-  document.getElementById('navStartBtn').addEventListener('click', () => showView('select'));
-  document.getElementById('heroStartBtn').addEventListener('click', () => showView('select'));
-  document.getElementById('historyStartBtn').addEventListener('click', () => showView('select'));
-  document.getElementById('howBtn').addEventListener('click', () => { showView('landing'); scrollToId('how'); });
+  // Brand click takes back to landing
+  document.querySelector('.brand').addEventListener('click', (e) => {
+    e.preventDefault();
+    if (state.view === 'test') {
+      openExitModal();
+      return;
+    }
+    showView('landing');
+    scrollToId('top');
+  });
+
+  document.getElementById('navStartBtn').addEventListener('click', () => {
+    playSound('click');
+    showView('select');
+  });
+  document.getElementById('heroStartBtn').addEventListener('click', () => {
+    playSound('click');
+    showView('select');
+  });
+  document.getElementById('historyStartBtn').addEventListener('click', () => {
+    playSound('click');
+    showView('select');
+  });
+  document.getElementById('howBtn').addEventListener('click', () => {
+    playSound('click');
+    showView('landing');
+    scrollToId('how');
+  });
+
   document.querySelectorAll('.nav-links a').forEach(a => {
     a.addEventListener('click', (e) => {
+      if (state.view === 'test') {
+        e.preventDefault();
+        openExitModal();
+        return;
+      }
       const view = a.dataset.view;
       if (view === 'landing') {
         e.preventDefault();
@@ -1164,23 +1330,134 @@ function initNav() {
       }
     });
   });
-  document.getElementById('selectBackBtn').addEventListener('click', () => showView('landing'));
-  document.getElementById('pickQuick').addEventListener('click', () => startTest(10));
-  document.getElementById('pickFull').addEventListener('click', () => startTest(15));
-  document.getElementById('retakeBtn').addEventListener('click', () => showView('select'));
-  document.getElementById('viewHistoryBtn').addEventListener('click', () => showView('history'));
 
-  const toggle = document.getElementById('themeToggle');
-  toggle.addEventListener('click', () => {
+  // Mobile menu toggle
+  const mobileToggle = document.getElementById('mobileToggle');
+  const mobileNav = document.getElementById('mobileNav');
+  if (mobileToggle && mobileNav) {
+    mobileToggle.addEventListener('click', () => {
+      const isOpen = mobileNav.classList.toggle('open');
+      mobileToggle.classList.toggle('active', isOpen);
+      mobileToggle.setAttribute('aria-expanded', String(isOpen));
+    });
+    document.querySelectorAll('#mobileNav a').forEach(a => {
+      a.addEventListener('click', (e) => {
+        mobileNav.classList.remove('open');
+        mobileToggle.classList.remove('active');
+        mobileToggle.setAttribute('aria-expanded', 'false');
+        if (state.view === 'test') {
+          e.preventDefault();
+          openExitModal();
+          return;
+        }
+        const view = a.dataset.view;
+        if (view === 'landing') {
+          e.preventDefault();
+          showView('landing');
+          if (a.dataset.scroll) setTimeout(() => scrollToId(a.dataset.scroll), 50);
+          else scrollToId('top');
+        } else if (view === 'history') {
+          e.preventDefault();
+          showView('history');
+        }
+      });
+    });
+    document.getElementById('mobileStartBtn').addEventListener('click', () => {
+      mobileNav.classList.remove('open');
+      mobileToggle.classList.remove('active');
+      mobileToggle.setAttribute('aria-expanded', 'false');
+      playSound('click');
+      showView('select');
+    });
+  }
+
+  document.getElementById('selectBackBtn').addEventListener('click', () => {
+    playSound('click');
+    showView('landing');
+  });
+  document.getElementById('pickQuick').addEventListener('click', () => {
+    playSound('click');
+    startTest(10);
+  });
+  document.getElementById('pickFull').addEventListener('click', () => {
+    playSound('click');
+    startTest(15);
+  });
+  document.getElementById('retakeBtn').addEventListener('click', () => {
+    playSound('click');
+    showView('select');
+  });
+  document.getElementById('viewHistoryBtn').addEventListener('click', () => {
+    playSound('click');
+    showView('history');
+  });
+
+  // Sound toggle
+  const soundBtn = document.getElementById('soundToggle');
+  try {
+    const savedSound = localStorage.getItem('iqlab_sound');
+    if (savedSound !== null) state.soundEnabled = savedSound === 'true';
+  } catch (e) {}
+  updateSoundUI();
+  soundBtn.addEventListener('click', () => {
+    state.soundEnabled = !state.soundEnabled;
+    try { localStorage.setItem('iqlab_sound', String(state.soundEnabled)); } catch (e) {}
+    updateSoundUI();
+    if (state.soundEnabled) playSound('click');
+    showToast(`Sound effects ${state.soundEnabled ? 'enabled' : 'muted'}.`);
+  });
+
+  // Theme toggle
+  const themeToggle = document.getElementById('themeToggle');
+  themeToggle.addEventListener('click', () => {
+    playSound('click');
     const isLight = document.body.getAttribute('data-theme') === 'light';
     document.body.setAttribute('data-theme', isLight ? 'dark' : 'light');
-    toggle.setAttribute('aria-pressed', String(!isLight));
+    themeToggle.setAttribute('aria-pressed', String(!isLight));
     try { localStorage.setItem('iqlab_theme', isLight ? 'dark' : 'light'); } catch (e) {}
   });
   try {
     const saved = localStorage.getItem('iqlab_theme');
-    if (saved) { document.body.setAttribute('data-theme', saved); toggle.setAttribute('aria-pressed', String(saved === 'light')); }
+    if (saved) {
+      document.body.setAttribute('data-theme', saved);
+      themeToggle.setAttribute('aria-pressed', String(saved === 'light'));
+    }
   } catch (e) {}
+
+  // Exit Modal actions
+  document.getElementById('testExitBtn').addEventListener('click', openExitModal);
+  document.getElementById('modalResumeBtn').addEventListener('click', closeExitModal);
+  document.getElementById('modalConfirmExitBtn').addEventListener('click', () => {
+    closeExitModal();
+    stopActiveTest();
+    showView('landing');
+    showToast('Assessment ended.');
+  });
+  document.getElementById('exitModal').addEventListener('click', (e) => {
+    if (e.target.id === 'exitModal') closeExitModal();
+  });
+}
+
+function initKeyboardNav() {
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const modal = document.getElementById('exitModal');
+      if (modal.classList.contains('active')) {
+        closeExitModal();
+        return;
+      }
+    }
+    if (state.view !== 'test' || !state.test || __answerLocked || state.testPausedForModal) return;
+    const key = e.key.toUpperCase();
+    const map = { '1': 0, 'A': 0, '2': 1, 'B': 1, '3': 2, 'C': 2, '4': 3, 'D': 3 };
+    if (key in map) {
+      const idx = map[key];
+      const buttons = document.querySelectorAll('#qOptions .q-option');
+      if (buttons[idx] && !buttons[idx].disabled) {
+        buttons[idx].click();
+      }
+    }
+  });
 }
 
 /* ---------------------------------------------------------
@@ -1225,7 +1502,6 @@ function orderByAdaptiveSchedule(pool, count) {
     if (!remaining.length) return;
     let idx = remaining.findIndex(q => q.difficulty === targetDiff);
     if (idx === -1) {
-      // pick the closest available difficulty
       const order = ['Easy','Medium','Hard','Expert'];
       const targetIdx = order.indexOf(targetDiff);
       let best = 0, bestDist = Infinity;
@@ -1253,6 +1529,8 @@ function startTest(count) {
     responses: [], // {question, chosen, correct, timeTaken, timedOut}
     currentOptionOrder: null,
     timer: null,
+    timeLimit: 0,
+    remainingSeconds: 0,
     startedAt: Date.now(),
     memoryHideTimeout: null
   };
@@ -1261,11 +1539,16 @@ function startTest(count) {
 }
 
 function currentQuestion() {
-  return state.test.questions[state.test.index];
+  return state.test ? state.test.questions[state.test.index] : null;
 }
 
 function renderQuestion() {
   const t = state.test;
+  if (!t || t.index >= t.questions.length) return;
+
+  // Unconditionally clear previous question's memory mask timeout!
+  clearTimeout(t.memoryHideTimeout);
+
   const q = currentQuestion();
   document.getElementById('qCounter').textContent = `QUESTION ${String(t.index + 1).padStart(2, '0')} / ${t.count}`;
   document.getElementById('qProgressFill').style.width = `${(t.index / t.count) * 100}%`;
@@ -1278,12 +1561,14 @@ function renderQuestion() {
 
   const visualEl = document.getElementById('qVisual');
   visualEl.innerHTML = q.visual || '';
+  visualEl.classList.remove('memory-hidden');
 
   const optionsEl = document.getElementById('qOptions');
   optionsEl.innerHTML = '';
   const letters = ['A', 'B', 'C', 'D'];
   const order = shuffleWith(q.options.map((opt, idx) => idx));
   t.currentOptionOrder = order;
+
   order.forEach((optIdx, pos) => {
     const btn = document.createElement('button');
     btn.className = 'q-option';
@@ -1293,10 +1578,8 @@ function renderQuestion() {
     optionsEl.appendChild(btn);
   });
 
-  // memory-hide behaviour: briefly show, then mask
+  // Memory masking behaviour: briefly show, then mask numbers/symbols
   if (q.memory && visualEl.innerHTML) {
-    clearTimeout(t.memoryHideTimeout);
-    visualEl.style.filter = '';
     t.memoryHideTimeout = setTimeout(() => {
       const boxes = visualEl.querySelectorAll('.seq-box');
       boxes.forEach(b => { b.dataset.orig = b.textContent; b.textContent = '?'; });
@@ -1325,37 +1608,37 @@ function startTimer(seconds) {
   const timerText = document.getElementById('qTimerText');
   timerText.classList.remove('warn', 'danger');
 
-  let remaining = seconds;
-  const total = seconds;
-  const questionStart = Date.now();
-  t.questionStart = questionStart;
-  updateTimerUI(remaining, total);
+  t.timeLimit = seconds;
+  t.remainingSeconds = seconds;
+  t.questionStart = Date.now();
+  updateTimerUI(seconds, seconds);
 
-  t.timer = setInterval(() => {
-    remaining -= 0.1;
-    if (remaining <= 0) {
-      remaining = 0;
-      updateTimerUI(remaining, total);
-      clearInterval(t.timer);
-      handleTimeout();
-      return;
-    }
-    updateTimerUI(remaining, total);
-  }, 100);
+  // If the exit modal is open (e.g. it opened during the advance delay), wait for resume.
+  if (state.testPausedForModal) return;
+  resumeTimer();
 }
 
 function updateTimerUI(remaining, total) {
   const ring = document.getElementById('ringProgress');
   const CIRC = 2 * Math.PI * 52;
-  const pct = remaining / total;
+  const pct = Math.max(0, remaining / total);
   ring.style.strokeDashoffset = String(CIRC * (1 - pct));
   document.getElementById('ringNumber').textContent = Math.ceil(remaining);
   const timerText = document.getElementById('qTimerText');
-  timerText.textContent = `${remaining.toFixed(1)}s`;
+  timerText.textContent = `${Math.max(0, remaining).toFixed(1)}s`;
+
   ring.classList.remove('warn', 'danger');
   timerText.classList.remove('warn', 'danger');
-  if (remaining <= 5) { ring.classList.add('danger'); timerText.classList.add('danger'); }
-  else if (remaining <= 8) { ring.classList.add('warn'); timerText.classList.add('warn'); }
+  if (remaining <= 4) {
+    ring.classList.add('danger');
+    timerText.classList.add('danger');
+    if (Math.abs(remaining - Math.round(remaining)) < 0.05 && Math.round(remaining) > 0) {
+      playSound('tick');
+    }
+  } else if (remaining <= 7) {
+    ring.classList.add('warn');
+    timerText.classList.add('warn');
+  }
 }
 
 let __answerLocked = false;
@@ -1364,8 +1647,12 @@ function handleAnswer(value, btnEl) {
   __answerLocked = true;
   const t = state.test;
   clearInterval(t.timer);
+  clearTimeout(t.memoryHideTimeout);
+  playSound('select');
+
   const q = currentQuestion();
-  const timeTaken = Math.min(q.timeLimit, (Date.now() - t.questionStart) / 1000);
+  // Derived from the countdown so time spent paused in the exit modal is excluded.
+  const timeTaken = Math.min(q.timeLimit, Math.max(0.1, t.timeLimit - t.remainingSeconds));
   const correct = value === q.answer;
 
   document.querySelectorAll('#qOptions .q-option').forEach(b => { b.disabled = true; });
@@ -1379,44 +1666,52 @@ function handleTimeout() {
   if (__answerLocked) return;
   __answerLocked = true;
   const t = state.test;
+  clearInterval(t.timer);
+  clearTimeout(t.memoryHideTimeout);
+
   const q = currentQuestion();
-  document.querySelectorAll('#qOptions .q-option').forEach(b => { b.disabled = true; b.classList.add('timeout'); });
+  document.querySelectorAll('#qOptions .q-option').forEach(b => {
+    b.disabled = true;
+    b.classList.add('timeout');
+  });
   t.responses.push({ question: q, chosen: null, correct: false, timeTaken: q.timeLimit, timedOut: true });
   advanceSoon();
 }
 
 function advanceSoon() {
-  setTimeout(() => {
+  clearTimeout(state.advanceTimeout);
+  state.advanceTimeout = setTimeout(() => {
     __answerLocked = false;
     const t = state.test;
+    if (!t) return;
     t.index++;
     if (t.index >= t.questions.length) {
       finishTest();
     } else {
       renderQuestion();
     }
-  }, 550);
+  }, 500);
 }
 
+// Fixed Focus Warning: only show when returning to the tab after leaving it
+let testWasHidden = false;
 function onVisibilityChange() {
-  if (document.hidden && state.view === 'test') {
+  if (state.view !== 'test') return;
+  if (document.hidden) {
+    testWasHidden = true;
+  } else if (testWasHidden) {
+    testWasHidden = false;
     const warn = document.getElementById('focusWarning');
-    warn.classList.add('show');
-    clearTimeout(window.__focusWarnTimeout);
-    window.__focusWarnTimeout = setTimeout(() => warn.classList.remove('show'), 3500);
+    if (warn) {
+      warn.classList.add('show');
+      clearTimeout(window.__focusWarnTimeout);
+      window.__focusWarnTimeout = setTimeout(() => warn.classList.remove('show'), 3500);
+    }
   }
 }
 
 /* ---------------------------------------------------------
    7. SCORING ENGINE
-   ---------------------------------------------------------
-   Composite score built from:
-     - accuracy (weighted by question difficulty)
-     - response speed (bonus for fast CORRECT answers only)
-     - category performance (used for breakdown, not raw score)
-     - consistency (low variance in response time on correct answers)
-     - unanswered questions (extra penalty beyond the zero points they earn)
-   Formula is deterministic — no randomness at scoring time.
    --------------------------------------------------------- */
 function computeResults(test) {
   const responses = test.responses;
@@ -1426,14 +1721,14 @@ function computeResults(test) {
   const correctTimes = [];
   responses.forEach(r => {
     if (r.correct) {
-      const speedBonus = Math.max(0, (r.question.timeLimit - r.timeTaken) / r.question.timeLimit); // 0..1
-      const points = r.question.weight * (1 + speedBonus * 0.4); // up to +40% for instant answers
+      const speedBonus = Math.max(0, (r.question.timeLimit - r.timeTaken) / r.question.timeLimit);
+      const points = r.question.weight * (1 + speedBonus * 0.4);
       earned += points;
       correctTimes.push(r.timeTaken);
     }
   });
   const maxPossible = totalWeight * 1.4;
-  const rawScore = maxPossible > 0 ? earned / maxPossible : 0; // 0..1
+  const rawScore = maxPossible > 0 ? earned / maxPossible : 0;
 
   // consistency: reward low variance in response time among correct answers
   let consistencyBonus = 0;
@@ -1441,8 +1736,8 @@ function computeResults(test) {
     const mean = correctTimes.reduce((a, b) => a + b, 0) / correctTimes.length;
     const variance = correctTimes.reduce((a, b) => a + (b - mean) ** 2, 0) / correctTimes.length;
     const stdDev = Math.sqrt(variance);
-    const normalizedStd = Math.min(1, stdDev / 7); // 7s spread treated as "high variance"
-    consistencyBonus = (1 - normalizedStd) * 3; // up to +3 IQ points
+    const normalizedStd = Math.min(1, stdDev / 7);
+    consistencyBonus = (1 - normalizedStd) * 3;
   }
 
   const unanswered = responses.filter(r => r.timedOut).length;
@@ -1464,7 +1759,7 @@ function computeResults(test) {
   const correctCount = responses.filter(r => r.correct).length;
   const incorrectCount = responses.filter(r => !r.correct && !r.timedOut).length;
   const attempted = responses.filter(r => !r.timedOut).length;
-  const accuracy = attempted > 0 ? Math.round((correctCount / responses.length) * 100) : 0;
+  const accuracy = responses.length > 0 ? Math.round((correctCount / responses.length) * 100) : 0;
   const times = responses.filter(r => !r.timedOut).map(r => r.timeTaken);
   const avgTime = times.length ? (times.reduce((a, b) => a + b, 0) / times.length) : 0;
   const fastest = times.length ? Math.min(...times) : 0;
@@ -1473,7 +1768,9 @@ function computeResults(test) {
   const diffOrder = ['Easy', 'Medium', 'Hard', 'Expert'];
   let difficultyReached = 'Easy';
   responses.forEach(r => {
-    if (diffOrder.indexOf(r.question.difficulty) > diffOrder.indexOf(difficultyReached)) difficultyReached = r.question.difficulty;
+    if (diffOrder.indexOf(r.question.difficulty) > diffOrder.indexOf(difficultyReached)) {
+      difficultyReached = r.question.difficulty;
+    }
   });
 
   const validGroups = groups.filter(g => breakdown[g] !== null);
@@ -1501,14 +1798,16 @@ function computeResults(test) {
 }
 
 /* ---------------------------------------------------------
-   8. RESULTS RENDERING + SHARE
+   8. RESULTS RENDERING + SHARE + REVIEW
    --------------------------------------------------------- */
 function finishTest() {
+  const responses = state.test ? state.test.responses : [];
   const result = computeResults(state.test);
   state.lastResult = result;
   saveHistoryEntry(result);
+  stopActiveTest();
   showView('results');
-  renderResults(result);
+  renderResults(result, responses);
 }
 
 const GROUP_LABELS = {
@@ -1519,12 +1818,16 @@ const GROUP_LABELS = {
   'Processing Speed': 'Processing Speed'
 };
 
-function renderResults(r) {
+function renderResults(r, responses) {
+  playSound('finish');
   document.getElementById('resultBand').textContent = r.band;
   const dial = document.getElementById('resultDialProgress');
   const CIRC = 2 * Math.PI * 96;
   dial.style.strokeDasharray = String(CIRC);
   dial.style.strokeDashoffset = String(CIRC);
+
+  // Trigger reliable reflow before animating stroke
+  void dial.getBoundingClientRect();
   animateCount(document.getElementById('resultScoreNumber'), 0, r.iq, 1200);
   requestAnimationFrame(() => {
     const pct = Math.min(1, Math.max(0, (r.iq - 55) / (160 - 55)));
@@ -1584,7 +1887,67 @@ function renderResults(r) {
   document.getElementById('shareAccuracy').textContent = `Accuracy: ${r.accuracy}%`;
   document.getElementById('shareTime').textContent = `Avg Time: ${r.avgTime.toFixed(1)}s`;
 
+  if (responses && responses.length) {
+    renderReview(responses);
+  }
+
   if (r.iq >= 130) launchConfetti();
+}
+
+function renderReview(responses) {
+  const listEl = document.getElementById('reviewList');
+  const toggleBtn = document.getElementById('toggleReviewBtn');
+  const toggleText = document.getElementById('toggleReviewText');
+  listEl.innerHTML = '';
+  listEl.hidden = true;
+  toggleBtn.setAttribute('aria-expanded', 'false');
+  toggleText.textContent = `Show All Solutions (${responses.length})`;
+
+  responses.forEach((r, idx) => {
+    const item = document.createElement('div');
+    item.className = 'review-item';
+    const statusClass = r.correct ? 'correct' : (r.timedOut ? 'timeout' : 'incorrect');
+    const statusText = r.correct ? '✓ Correct' : (r.timedOut ? '⏱ Timed Out' : '✗ Incorrect');
+
+    item.innerHTML = `
+      <div class="review-item-head">
+        <div class="review-badge-group">
+          <span class="review-num">#${String(idx + 1).padStart(2, '0')}</span>
+          <span class="q-category">${r.question.category}</span>
+          <span class="review-status-pill ${statusClass}">${statusText}</span>
+        </div>
+        <span class="review-time">${r.timeTaken.toFixed(1)}s response</span>
+      </div>
+      <div class="review-q-text">${r.question.question}</div>
+      ${r.question.visual ? `<div class="q-visual" style="margin-bottom:14px;">${r.question.visual}</div>` : ''}
+      <div class="review-answers">
+        <div class="ans-box ${r.correct ? 'user-correct' : (r.timedOut ? 'user-wrong' : 'user-wrong')}">
+          <span class="ans-label">Your Selection</span>
+          <span class="ans-val">${r.timedOut ? 'No answer (Time expired)' : (r.chosen ? r.chosen : '—')}</span>
+        </div>
+        <div class="ans-box correct-solution">
+          <span class="ans-label">Correct Solution</span>
+          <span class="ans-val">${r.question.answer}</span>
+        </div>
+      </div>
+      <div class="review-explanation"><strong>Explanation:</strong> ${r.question.explanation}</div>
+    `;
+    listEl.appendChild(item);
+  });
+}
+
+function initReviewAccordion() {
+  const toggleBtn = document.getElementById('toggleReviewBtn');
+  const listEl = document.getElementById('reviewList');
+  const toggleText = document.getElementById('toggleReviewText');
+  toggleBtn.addEventListener('click', () => {
+    const isHidden = listEl.hidden;
+    listEl.hidden = !isHidden;
+    toggleBtn.setAttribute('aria-expanded', String(isHidden));
+    const total = state.lastResult ? state.lastResult.totalQuestions : '';
+    toggleText.textContent = isHidden ? 'Hide Solutions' : `Show All Solutions (${total})`;
+    playSound('click');
+  });
 }
 
 function animateCount(el, from, to, duration) {
@@ -1599,7 +1962,7 @@ function animateCount(el, from, to, duration) {
 }
 
 function shareText(r) {
-  return `🧠 IQ Tester\nMY IQ-STYLE SCORE\n${r.iq} — ${r.band.toUpperCase()}\nAccuracy: ${r.accuracy}% | Avg Time: ${r.avgTime.toFixed(1)}s\nCan you beat my score?`;
+  return `🧠 IQ Tester\nMY IQ-STYLE SCORE: ${r.iq} (${r.band.toUpperCase()})\nAccuracy: ${r.accuracy}% | Avg Time: ${r.avgTime.toFixed(1)}s\nChallenge your mind: test your cognitive reasoning!`;
 }
 
 function initShareButtons() {
@@ -1610,22 +1973,27 @@ function initShareButtons() {
     try {
       if (navigator.share) {
         await navigator.share({ title: 'My IQ Tester Result', text });
+        showToast('Shared successfully!');
       } else {
-        await copyToClipboard(text);
+        const ok = await copyToClipboard(text);
+        showToast(ok ? 'Result copied to clipboard!' : 'Could not copy result.');
       }
     } catch (e) {
-      // user cancelled share or share failed — fall back silently
+      // user cancelled share
     }
   });
+
   document.getElementById('copyBtn').addEventListener('click', async () => {
     const r = state.lastResult;
     if (!r) return;
     const ok = await copyToClipboard(shareText(r));
     const confirmEl = document.getElementById('copyConfirm');
-    confirmEl.textContent = ok ? 'Copied to clipboard.' : 'Could not copy — please copy manually.';
-    setTimeout(() => { confirmEl.textContent = ''; }, 2500);
+    confirmEl.textContent = ok ? '✓ Copied to clipboard!' : 'Could not copy — please copy manually.';
+    showToast(ok ? 'Result copied to clipboard!' : 'Copy failed.');
+    setTimeout(() => { confirmEl.textContent = ''; }, 3000);
   });
 }
+
 async function copyToClipboard(text) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1635,8 +2003,11 @@ async function copyToClipboard(text) {
   } catch (e) {}
   try {
     const ta = document.createElement('textarea');
-    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
     document.execCommand('copy');
     document.body.removeChild(ta);
     return true;
@@ -1654,8 +2025,8 @@ function saveHistoryEntry(r) {
       date: r.date, score: r.iq, band: r.band, accuracy: r.accuracy,
       avgTime: r.avgTime, questions: r.totalQuestions
     });
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(-40)));
-  } catch (e) { /* storage unavailable — fail gracefully */ }
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(-50)));
+  } catch (e) { /* storage unavailable */ }
 }
 function loadHistory() {
   try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch (e) { return []; }
@@ -1679,7 +2050,7 @@ function renderHistory() {
   const recent = list.slice(-10);
   listEl.innerHTML = list.slice().reverse().map(item => `
     <div class="history-item">
-      <span class="history-date">${new Date(item.date).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}</span>
+      <span class="history-date">${new Date(item.date).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
       <div class="history-metrics">
         <span>Score: <strong>${item.score}</strong></span>
         <span>Accuracy: <strong>${item.accuracy}%</strong></span>
@@ -1690,71 +2061,113 @@ function renderHistory() {
   `).join('');
 
   const svg = document.getElementById('trendSvg');
-  const w = 600, h = 220, pad = 30;
+  const w = 600, h = 220, padX = 40, padY = 35;
   if (recent.length < 2) {
-    svg.innerHTML = `<text x="${w/2}" y="${h/2}" fill="var(--text-faint)" font-size="13" text-anchor="middle" font-family="Inter">Take one more test to see your trend.</text>`;
+    svg.innerHTML = `<text x="${w/2}" y="${h/2}" fill="var(--text-faint)" font-size="14" text-anchor="middle" font-family="Inter">Take at least 2 tests to visualize your performance curve.</text>`;
     document.getElementById('trendDelta').textContent = '';
     return;
   }
   const scores = recent.map(x => x.score);
-  const min = Math.min(...scores) - 5, max = Math.max(...scores) + 5;
-  const stepX = (w - pad * 2) / (recent.length - 1);
+  const minScore = Math.min(...scores);
+  const maxScore = Math.max(...scores);
+  const range = Math.max(12, maxScore - minScore + 10);
+  const baseMin = minScore - 5;
+
+  const stepX = (w - padX * 2) / (recent.length - 1);
   const pts = recent.map((item, i) => {
-    const x = pad + i * stepX;
-    const y = h - pad - ((item.score - min) / (max - min)) * (h - pad * 2);
+    const x = padX + i * stepX;
+    const y = h - padY - ((item.score - baseMin) / range) * (h - padY * 2);
     return [x, y];
   });
+
   const path = pts.map((p, i) => (i === 0 ? 'M' : 'L') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ');
-  const dots = pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="4" fill="var(--cyan)"/>`).join('');
-  const labels = recent.map((item, i) => `<text x="${pts[i][0].toFixed(1)}" y="${pts[i][1] - 12}" fill="var(--text-dim)" font-size="11" text-anchor="middle" font-family="JetBrains Mono">${item.score}</text>`).join('');
-  svg.innerHTML = `<path d="${path}" fill="none" stroke="var(--violet)" stroke-width="2.5"/>${dots}${labels}`;
+  const areaPath = `${path} L ${pts[pts.length - 1][0].toFixed(1)},${h - padY} L ${pts[0][0].toFixed(1)},${h - padY} Z`;
+
+  // Grid line for base
+  const baseline = `<line x1="${padX}" y1="${h - padY}" x2="${w - padX}" y2="${h - padY}" stroke="var(--border)" stroke-width="1" stroke-dasharray="4 4"/>`;
+  const areaGradient = `
+    <defs>
+      <linearGradient id="trendGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="var(--violet)" stop-opacity="0.35"/>
+        <stop offset="100%" stop-color="var(--violet)" stop-opacity="0.0"/>
+      </linearGradient>
+    </defs>
+    <path d="${areaPath}" fill="url(#trendGrad)"/>
+  `;
+  const dots = pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="5" fill="var(--cyan)" stroke="var(--bg)" stroke-width="2"/>`).join('');
+  const labels = recent.map((item, i) => `<text x="${pts[i][0].toFixed(1)}" y="${pts[i][1] - 12}" fill="var(--text-dim)" font-size="11.5" font-weight="600" text-anchor="middle" font-family="JetBrains Mono">${item.score}</text>`).join('');
+
+  svg.innerHTML = `${areaGradient}${baseline}<path d="${path}" fill="none" stroke="var(--violet)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>${dots}${labels}`;
 
   const delta = recent[recent.length - 1].score - recent[0].score;
   const deltaEl = document.getElementById('trendDelta');
-  if (delta > 0) deltaEl.textContent = `Your score improved by ${delta} point${delta === 1 ? '' : 's'}.`;
-  else if (delta < 0) deltaEl.textContent = `Your score changed by ${delta} points since your first test.`;
-  else deltaEl.textContent = 'Your score has stayed consistent.';
+  if (delta > 0) deltaEl.textContent = `▲ Your score improved by +${delta} points compared to your earlier test.`;
+  else if (delta < 0) deltaEl.textContent = `▼ Your score shifted by ${delta} points. Keep training!`;
+  else deltaEl.textContent = '● Your cognitive performance has stayed remarkably consistent.';
   deltaEl.style.color = delta >= 0 ? 'var(--green)' : 'var(--amber)';
+}
+
+function initHistoryActions() {
+  const clearBtn = document.getElementById('clearHistoryBtn');
+  if (clearBtn) {
+    clearBtn.addEventListener('click', () => {
+      const list = loadHistory();
+      if (!list.length) {
+        showToast('History is already empty.');
+        return;
+      }
+      if (confirm('Clear all recorded assessment history? This cannot be undone.')) {
+        try { localStorage.removeItem(HISTORY_KEY); } catch (e) {}
+        renderHistory();
+        playSound('click');
+        showToast('Assessment history cleared.');
+      }
+    });
+  }
 }
 
 /* ---------------------------------------------------------
    10. MISC: confetti, toast, boot
    --------------------------------------------------------- */
 function launchConfetti() {
-  const colors = ['#778D7A', '#D4C4A8', '#415A77', '#F4F1DE'];
+  const colors = ['#8ECAAF', '#E2D5BE', '#52B788', '#3D5A80', '#F8F7EE'];
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (reduce) return;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 65; i++) {
     const piece = document.createElement('span');
     piece.className = 'confetti-piece';
     piece.style.left = Math.random() * 100 + 'vw';
     piece.style.width = (5 + Math.random() * 5) + 'px';
     piece.style.height = (8 + Math.random() * 8) + 'px';
     piece.style.background = colors[i % colors.length];
-    piece.style.animationDuration = (2.5 + Math.random() * 1.8) + 's';
+    piece.style.animationDuration = (2.2 + Math.random() * 1.8) + 's';
     piece.style.animationDelay = (Math.random() * 0.4) + 's';
     document.body.appendChild(piece);
-    setTimeout(() => piece.remove(), 5000);
+    setTimeout(() => piece.remove(), 4800);
   }
 }
 
+let __toastTimeout = null;
 function showToast(msg) {
   const toast = document.getElementById('toast');
   toast.textContent = msg;
   toast.classList.add('show');
-  setTimeout(() => toast.classList.remove('show'), 2600);
+  clearTimeout(__toastTimeout);
+  __toastTimeout = setTimeout(() => toast.classList.remove('show'), 2800);
 }
 
 function boot() {
   if (!BANK_IS_VALID) {
-    showToast('Question bank failed validation — check the console.');
+    showToast('Question bank notice — check console for details.');
   }
   try {
     initHeroDial();
-  } catch (e) { console.error('Hero dial failed to render', e); }
+  } catch (e) { console.error('Hero dial error', e); }
   initNav();
+  initKeyboardNav();
   initShareButtons();
-  try { window.addEventListener('resize', () => {}); } catch (e) {}
+  initReviewAccordion();
+  initHistoryActions();
 }
 
 document.addEventListener('DOMContentLoaded', boot);
